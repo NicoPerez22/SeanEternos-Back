@@ -1,4 +1,4 @@
--- Ejecutar en el esquema de la API. Resultado esperado: 67 filas con estado OK.
+-- Ejecutar en el esquema de la API. Resultado esperado: 92 filas con estado OK.
 -- No ejecuta procedimientos ni modifica datos.
 WITH expected AS (
 SELECT 'sp_ap_count_team_events' AS procedureName, 1 AS expectedParameters
@@ -134,6 +134,56 @@ UNION ALL
 SELECT 'sp_review_transfer_offer' AS procedureName, 4 AS expectedParameters
 UNION ALL
 SELECT 'sp_save_match_report' AS procedureName, 5 AS expectedParameters
+UNION ALL
+SELECT 'sp_ap_get_tournament_configuration' AS procedureName, 1 AS expectedParameters
+UNION ALL
+SELECT 'sp_ap_get_configuration_teams' AS procedureName, 1 AS expectedParameters
+UNION ALL
+SELECT 'sp_ap_lock_tournament_configuration' AS procedureName, 1 AS expectedParameters
+UNION ALL
+SELECT 'sp_ap_update_tournament_configuration' AS procedureName, 5 AS expectedParameters
+UNION ALL
+SELECT 'sp_ap_save_bracket_settings' AS procedureName, 3 AS expectedParameters
+UNION ALL
+SELECT 'sp_ap_lock_bracket_tournament' AS procedureName, 1 AS expectedParameters
+UNION ALL
+SELECT 'sp_ap_get_bracket_settings' AS procedureName, 1 AS expectedParameters
+UNION ALL
+SELECT 'sp_ap_get_latest_bracket_round' AS procedureName, 1 AS expectedParameters
+UNION ALL
+SELECT 'sp_ap_lock_bracket_round_matches' AS procedureName, 2 AS expectedParameters
+UNION ALL
+SELECT 'sp_ap_create_bracket_tie' AS procedureName, 4 AS expectedParameters
+UNION ALL
+SELECT 'sp_ap_create_bracket_match' AS procedureName, 6 AS expectedParameters
+UNION ALL
+SELECT 'sp_ap_lock_round_for_report' AS procedureName, 1 AS expectedParameters
+UNION ALL
+SELECT 'sp_ap_create_report_image' AS procedureName, 3 AS expectedParameters
+UNION ALL
+SELECT 'sp_ap_get_report_images' AS procedureName, 1 AS expectedParameters
+UNION ALL
+SELECT 'sp_ap_save_bracket_decision' AS procedureName, 2 AS expectedParameters
+UNION ALL
+SELECT 'sp_ap_close_bracket_round' AS procedureName, 2 AS expectedParameters
+UNION ALL
+SELECT 'sp_ap_get_competition_settings' AS procedureName, 1 AS expectedParameters
+UNION ALL
+SELECT 'sp_ap_save_competition_settings' AS procedureName, 5 AS expectedParameters
+UNION ALL
+SELECT 'sp_ap_get_fantasy_lineup' AS procedureName, 1 AS expectedParameters
+UNION ALL
+SELECT 'sp_ap_lock_fantasy_lineup' AS procedureName, 2 AS expectedParameters
+UNION ALL
+SELECT 'sp_ap_lock_fantasy_player' AS procedureName, 1 AS expectedParameters
+UNION ALL
+SELECT 'sp_ap_save_fantasy_starter' AS procedureName, 4 AS expectedParameters
+UNION ALL
+SELECT 'sp_ap_update_fantasy_lineup' AS procedureName, 3 AS expectedParameters
+UNION ALL
+SELECT 'sp_ap_get_fantasy_scoring_weeks' AS procedureName, 0 AS expectedParameters
+UNION ALL
+SELECT 'sp_ap_get_fantasy_standings' AS procedureName, 2 AS expectedParameters
 ), actual_parameters AS (
  SELECT SPECIFIC_SCHEMA, SPECIFIC_NAME, COUNT(*) AS parameterCount
  FROM information_schema.PARAMETERS

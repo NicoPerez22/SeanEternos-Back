@@ -9,6 +9,7 @@ import { Image } from './entity/image.entity';
 @Module({
   imports: [ConfigModule, TypeOrmModule.forFeature([Image])],
   providers: [UploadService, CloudinaryProvider],
+  exports: [UploadService],
   controllers: [UploadController],
 })
 export class UploadModule {}

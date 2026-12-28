@@ -11,7 +11,7 @@ Requiere MySQL 8.0.21 o posterior (incluido 8.4) y el esquema existente. No es u
 1. Abrir stored-procedures.sql en MySQL Workbench.
 2. Seleccionar como esquema predeterminado la misma base que usa la API.
 3. Ejecutar el archivo completo, incluidos los delimitadores.
-4. Ejecutar [verify-stored-procedures.sql](verify-stored-procedures.sql). Debe devolver 67 filas con estado OK: 54 SP nuevos y 13 preexistentes. Comprueba presencia y cantidad de parámetros, sin ejecutar lógica de negocio.
+4. Ejecutar [verify-stored-procedures.sql](verify-stored-procedures.sql). Debe devolver 92 filas con estado OK: 79 SP con prefijo sp_ap_ y 13 preexistentes. Comprueba presencia y cantidad de parámetros, sin ejecutar lógica de negocio.
 5. Desplegar la API después de importar y probar sobre una base de prueba.
 
 Alternativamente, desde la raíz del proyecto, iniciar el cliente:
@@ -95,3 +95,38 @@ En este entorno se validaron la compilación y las pruebas sin una base de datos
 Se conservaron los nombres y relaciones originales, incluidos los usos de players.teamId y players.idTeam. También se conserva la eliminación de tournament_statistics: debe ser un objeto actualizable, como ya exigía el código anterior. Las entidades del repositorio no describen todas las tablas usadas; no sustituyen la validación con el esquema real.
 
 Referencias: [CALL y sus resultados](https://dev.mysql.com/doc/refman/8.4/en/call.html), [JSON_TABLE](https://dev.mysql.com/doc/refman/8.0/en/json-table-functions.html), [funciones de agregación JSON](https://dev.mysql.com/doc/refman/8.0/en/aggregate-functions.html).
+
+## Calendario, capturas y eliminatorias
+
+Antes de actualizar la API, ejecutar `sql/match-report-images.sql` y
+`sql/tournament-bracket-settings.sql`, reimportar `sql/stored-procedures.sql`
+y verificar el esquema con `sql/verify-stored-procedures.sql`.
+La cuenta de la API necesita permisos de lectura y escritura sobre las tablas nuevas.
+
+En una copia de la base, comprobar que `sp_create_match_report_draft` devuelve
+el campo `draftId` y participa de la transacción abierta por la API. Probar
+también la generación de un cruce de partido único y de ida y vuelta y su programación semanal.
+
+## Configuración de competencias
+
+Ejecutar `sql/tournament-competition-settings.sql` y aplicar una vez
+`sql/tournament-competition-playoffs.sql` y después
+`sql/tournament-competition-split-playoffs.sql`, antes de reimportar
+`sql/stored-procedures.sql`. La tabla nueva guarda ascensos y descensos
+y promociones de ascenso y descenso por torneo, con borrado en cascada.
+La separación conserva los cupos anteriores como promociones de descenso. El formato conserva su relación con
+`formats` y los partidos por llave se guardan en
+`tournament_bracket_settings`.
+
+## Fantasy
+
+Ejecutar `sql/fantasy-lineups.sql` antes de reimportar `sql/stored-procedures.sql`.
+Las tablas guardan los puestos por usuario, la semana, el contador de cambios y
+la versión de la alineación. La cuenta de la API requiere acceso a las tablas nuevas.
+
+Ejecutar después `sql/fantasy-scoring.sql` y antes de reimportar las rutinas.
+El historial conserva los titulares para cada corte de puntuación. Se usa la
+lunes a las 00:00, hora argentina, de la semana programada o de la fecha
+propia del partido. Los partidos sin fecha quedan fuera del puntaje hasta
+que se programen. Fantasy acumula los puntos de todas las competencias
+en una sola clasificación y usa el mismo cálculo para el detalle semanal.

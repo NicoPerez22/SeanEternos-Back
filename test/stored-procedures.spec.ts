@@ -53,9 +53,13 @@ describe('Stored procedure migration contract', () => {
                   : 0,
               ).toBe(definition?.arity);
               if (node.expression.text === 'callProcedureCommand') {
-                expect(definition?.body).toContain(
-                  'ROW_COUNT() AS affectedRows',
-                );
+                const body = definition?.body ?? '';
+                const savedCount = body.match(/SELECT (v_\w+) AS affectedRows/i)?.[1];
+                if (savedCount) {
+                  expect(body).toContain('SET ' + savedCount + ' = ROW_COUNT();');
+                } else {
+                  expect(body).toContain('ROW_COUNT() AS affectedRows');
+                }
               }
               used.add(name);
             }
@@ -78,7 +82,7 @@ describe('Stored procedure migration contract', () => {
     }
     inspectDirectory(join(root, 'src'));
     expect([...used].sort()).toEqual([...definitions.keys()].sort());
-    expect(used.size).toBe(54);
+    expect(used.size).toBe(79);
     expect(sql).not.toMatch(/\$\{|\?/);
     expect(sql.replace(/^--.*$/gm, '')).not.toMatch(
       /\b(?:COMMIT|ROLLBACK|START TRANSACTION)\b/i,
@@ -152,6 +156,7 @@ function makeTournament(query: jest.Mock) {
   };
   const dataSource = { query: jest.fn(), createQueryRunner: () => runner };
   const service = new TournamentService(
+    {} as any,
     {} as any,
     {} as any,
     {} as any,
@@ -254,6 +259,7 @@ describe('API procedure integration', () => {
       {} as any,
       {} as any,
       {} as any,
+      {} as any,
       { query } as any,
       {} as any,
     );
@@ -295,5 +301,152 @@ describe('API procedure integration', () => {
       data: [{ id: 3, targetPlayers: [{ id: 8 }], offeredPlayers: [] }],
       meta: { total: 21, totalPages: 2, page: 2 },
     });
+  });
+});
+
+describe('Tournament reporting and elimination workflows', () => {
+  function tournamentService(dataSource: any, uploads: any = {}) {
+    return new TournamentService(
+      uploads, {} as any, {} as any, {} as any, {} as any, {} as any,
+      dataSource, {} as any,
+    );
+  }
+
+  it('associates uploaded evidence with the draft and cleans up if association fails', async () => {
+    const query = jest.fn()
+      .mockResolvedValueOnce([[{ tournamentId: 7, state: 0, homeOwner: 10 }]])
+      .mockResolvedValueOnce([[{ draftId: 24 }]])
+      .mockRejectedValueOnce(new Error('No write access'));
+    const runner = {
+      query, isTransactionActive: true, connect: jest.fn(), startTransaction: jest.fn(),
+      commitTransaction: jest.fn(), rollbackTransaction: jest.fn(), release: jest.fn(),
+    };
+    const uploads = {
+      uploadReportImage: jest.fn().mockResolvedValue({
+        public_id: 'match-reports/capture', secure_url: 'https://example.test/capture.jpg',
+      }),
+      deleteFile: jest.fn(),
+    };
+    const service = tournamentService({ createQueryRunner: () => runner }, uploads);
+    const file = {
+      buffer: Buffer.from('ffd8ff', 'hex'), size: 3, mimetype: 'image/jpeg',
+    } as Express.Multer.File;
+
+    await expect(service.createDraft(
+      { roundId: 5, tournamentId: 7, homeGoals: 2, awayGoals: 1 },
+      { id: 10, idRol: '2' } as any,
+      [file],
+    )).rejects.toThrow('No write access');
+    expect(query).toHaveBeenLastCalledWith(
+      'CALL sp_ap_create_report_image(?, ?, ?)',
+      [24, 'match-reports/capture', 'https://example.test/capture.jpg'],
+    );
+    expect(runner.rollbackTransaction).toHaveBeenCalled();
+    expect(runner.commitTransaction).not.toHaveBeenCalled();
+    expect(uploads.deleteFile).toHaveBeenCalledWith('match-reports/capture');
+  });
+
+  it('rejects a second pending report before uploading its evidence', async () => {
+    const query = jest.fn().mockResolvedValue([[
+      { tournamentId: 7, state: 0, homeOwner: 10, hasPendingReport: 1 },
+    ]]);
+    const runner = {
+      query, isTransactionActive: true, connect: jest.fn(), startTransaction: jest.fn(),
+      rollbackTransaction: jest.fn(), release: jest.fn(),
+    };
+    const uploads = { uploadReportImage: jest.fn() };
+    const service = tournamentService({ createQueryRunner: () => runner }, uploads);
+    const image = {
+      buffer: Buffer.from('ffd8ff', 'hex'), size: 3, mimetype: 'image/jpeg',
+    } as Express.Multer.File;
+
+    await expect(service.createDraft(
+      { roundId: 5, tournamentId: 7, homeGoals: 2, awayGoals: 1 },
+      { id: 10, idRol: '2' } as any,
+      [image],
+    )).rejects.toMatchObject({ status: 409 });
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(uploads.uploadReportImage).not.toHaveBeenCalled();
+    expect(runner.rollbackTransaction).toHaveBeenCalled();
+    expect(runner.release).toHaveBeenCalled();
+  });
+
+  it('accepts 20 report images and rejects 21 before starting an upload', async () => {
+    const query = jest.fn()
+      .mockResolvedValueOnce([[{ tournamentId: 7, state: 0, homeOwner: 10 }]])
+      .mockResolvedValueOnce([[{ draftId: 24 }]])
+      .mockResolvedValue([[{ affectedRows: 1 }]]);
+    const runner = {
+      query, connect: jest.fn(), startTransaction: jest.fn(),
+      commitTransaction: jest.fn(), release: jest.fn(),
+    };
+    const createQueryRunner = jest.fn(() => runner);
+    const uploads = {
+      uploadReportImage: jest.fn().mockImplementation(async file => ({
+        public_id: file.originalname,
+        secure_url: 'https://example.test/' + file.originalname,
+      })),
+    };
+    const service = tournamentService({ createQueryRunner }, uploads);
+    const files = Array.from({ length: 21 }, (_, index) => ({
+      buffer: Buffer.from('ffd8ff', 'hex'), size: 3, mimetype: 'image/jpeg',
+      originalname: index + '.jpg',
+    } as Express.Multer.File));
+    const report = { roundId: 5, tournamentId: 7, homeGoals: 2, awayGoals: 1 };
+    const user = { id: 10, idRol: '2' } as any;
+
+    await expect(service.createDraft(report, user, files)).rejects.toThrow('20');
+    expect(createQueryRunner).not.toHaveBeenCalled();
+    expect(uploads.uploadReportImage).not.toHaveBeenCalled();
+
+    await expect(service.createDraft(report, user, files.slice(0, 20)))
+      .resolves.toMatchObject({ draftId: 24 });
+    expect(uploads.uploadReportImage).toHaveBeenCalledTimes(20);
+    expect(query.mock.calls.filter(([sql]) => sql.includes('sp_ap_create_report_image')))
+      .toHaveLength(20);
+    expect(runner.commitTransaction).toHaveBeenCalledTimes(1);
+  });
+
+  it('validates the combined league slots and preserves playoffs on legacy edits', async () => {
+    const query = jest.fn()
+      .mockResolvedValueOnce([[{ formatId: 3, formatLocked: 1, teamCount: 5 }]])
+      .mockResolvedValueOnce([[{ formatId: 3, formatLocked: 1, teamCount: 5 }]])
+      .mockResolvedValueOnce([[{ promotionCount: 1, relegationCount: 1, promotionPlayoffCount: 1, relegationPlayoffCount: 2 }]])
+      .mockResolvedValue([[{ affectedRows: 1 }]]);
+    const service = tournamentService({ transaction: (work: any) => work({ query }) });
+    const config = { name: 'Liga', legs: 1 };
+
+    await expect(service.updateConfiguration(7, {
+      ...config, competitionSettings: { promotionCount: 2, relegationCount: 1, promotionPlayoffCount: 1, relegationPlayoffCount: 2 },
+    })).rejects.toThrow('supera');
+    expect(query).toHaveBeenCalledTimes(1);
+
+    await service.updateConfiguration(7, {
+      ...config, competitionSettings: { promotionCount: 1, relegationCount: 1 },
+    });
+    expect(query).toHaveBeenCalledWith('CALL sp_ap_save_competition_settings(?, ?, ?, ?, ?)', [7, 1, 1, 1, 2]);
+  });
+
+  it('advances the winner of the aggregate score and the selected tiebreak winner', async () => {
+    const query = jest.fn()
+      .mockResolvedValueOnce([[{ formatId: 1 }]])
+      .mockResolvedValueOnce([[{ legs: 1 }]])
+      .mockResolvedValueOnce([[{ round: 1 }]])
+      .mockResolvedValueOnce([[
+        { tieId: 8, teamA: 10, teamB: 11, home: 10, homeGoals: 1, awayGoals: 0, state: 1 },
+        { tieId: 8, teamA: 10, teamB: 11, home: 11, homeGoals: 3, awayGoals: 0, state: 1 },
+        { tieId: 9, teamA: 20, teamB: 21, home: 20, homeGoals: 2, awayGoals: 2, state: 1 },
+      ]])
+      .mockResolvedValueOnce([[{ affectedRows: 1 }]])
+      .mockResolvedValueOnce([[{ affectedRows: 2 }]])
+      .mockResolvedValueOnce([[{ affectedRows: 1, insertId: 12 }]])
+      .mockResolvedValueOnce([[{ affectedRows: 1 }]]);
+    const service = tournamentService({ transaction: (work: any) => work({ query }) });
+
+    await expect(service.generateBracket(5, [], 1, { 9: 21 }))
+      .resolves.toEqual({ round: 2, ties: 1 });
+    expect(query).toHaveBeenCalledWith('CALL sp_ap_save_bracket_decision(?, ?)', [9, 21]);
+    expect(query).toHaveBeenCalledWith('CALL sp_ap_create_bracket_tie(?, ?, ?, ?)', [5, 2, 11, 21]);
+    expect(query).toHaveBeenCalledWith('CALL sp_ap_create_bracket_match(?, ?, ?, ?, ?, ?)', [5, 2, 12, 1, 11, 21]);
   });
 });

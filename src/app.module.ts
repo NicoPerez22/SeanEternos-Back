@@ -1,3 +1,4 @@
+import { FantasyModule } from './fantasy/fantasy.module';
 import { Module } from '@nestjs/common';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
@@ -25,6 +26,7 @@ import { resolveEnvFilePath } from './config/resolve-env-file';
     UploadModule,
     PlayerModule,
     DashboardModule,
+    FantasyModule,
     TypeOrmModule.forRoot({
       type: 'mysql',
       host: process.env.MYSQLHOST,

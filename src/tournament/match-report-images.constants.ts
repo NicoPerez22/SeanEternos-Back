@@ -1,0 +1,2 @@
+export const MAX_MATCH_REPORT_IMAGES = 20;
+export const MAX_MATCH_REPORT_IMAGE_BYTES = 300_000;

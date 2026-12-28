@@ -14,29 +14,32 @@ export class UploadService {
   ) {}
 
   async uploadImage(file: Express.Multer.File): Promise<Image> {
-    const result = await new Promise<UploadApiResponse>((resolve, reject) => {
-      const stream = this.cloudinary.uploader.upload_stream(
-        { folder: 'mi_app' },
-        (error, result) => {
-          if (error) return reject(error);
-          if (result) {
-            resolve(result);
-          } else {
-            reject(new Error('Upload result is undefined'));
-          }
-        },
-      );
-
-      Readable.from(file.buffer).pipe(stream);
-    });
-
+    const result = await this.upload(file, 'mi_app');
     const image = this.imageRepository.create({
       publicId: result.public_id,
       secureUrl: result.secure_url,
       originalName: file.originalname,
     });
-
     return this.imageRepository.save(image);
+  }
+
+  uploadReportImage(file: Express.Multer.File): Promise<UploadApiResponse> {
+    return this.upload(file, 'match-reports');
+  }
+
+  private upload(file: Express.Multer.File, folder: string): Promise<UploadApiResponse> {
+    return new Promise((resolve, reject) => {
+      const stream = this.cloudinary.uploader.upload_stream(
+        { folder, resource_type: 'image', timeout: 15000 },
+        (error, result) => {
+          if (error) return reject(error);
+          if (result) return resolve(result);
+          reject(new Error('Cloudinary no devolvió la imagen'));
+        },
+      );
+      stream.on('error', reject);
+      Readable.from(file.buffer).pipe(stream);
+    });
   }
 
   async findAll(): Promise<Image[]> {

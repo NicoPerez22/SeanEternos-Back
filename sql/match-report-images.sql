@@ -1,0 +1,7 @@
+CREATE TABLE IF NOT EXISTS match_report_images (
+  id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  draftId INT NOT NULL,
+  publicId VARCHAR(255) NOT NULL,
+  secureUrl VARCHAR(1024) NOT NULL,
+  INDEX (draftId)
+);

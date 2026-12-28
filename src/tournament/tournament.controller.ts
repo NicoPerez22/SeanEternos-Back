@@ -1,3 +1,5 @@
+import { MAX_MATCH_REPORT_IMAGES, MAX_MATCH_REPORT_IMAGE_BYTES } from './match-report-images.constants';
+import { FilesInterceptor } from '@nestjs/platform-express';
 import { TournamentService } from './tournament.service';
 import {
   Body,
@@ -12,6 +14,8 @@ import {
   Query,
   Req,
   UseGuards,
+  UseInterceptors,
+  UploadedFiles,
 } from '@nestjs/common';
 import { CreateTournamentDto } from './dto/tournament.dto';
 import { AuthGuard } from 'src/auth/auth.guard';
@@ -43,16 +47,17 @@ export class TournamentController {
   }
 
   /** El JWT solo trae el email: el rol se consulta en la base. */
-  private async requireAdmin(request: any): Promise<void> {
+  private async requireAdmin(request: any) {
     const user = request.user?.email
       ? await this.userService.findOneByEmail(request.user.email)
       : null;
-    if (Number(user?.idRol) !== 1) {
+    if (!user || Number(user.idRol) !== 1) {
       throw resultError(
         HttpStatus.FORBIDDEN,
-        'Solo los administradores pueden editar resultados',
+        'Esta operación requiere permisos de administración',
       );
     }
+    return user;
   }
 
   @Get('formats')
@@ -91,10 +96,13 @@ export class TournamentController {
   }
 
   @Get('admin/match-report-drafts')
+  @UseGuards(AuthGuard)
   async adminListDrafts(
+    @Req() request: any,
     @Query('status') status?: string,
     @Query('tournamentId') tournamentId?: string,
   ) {
+    await this.requireAdmin(request);
     return await this.tournamentService.listDrafts({
       status: status ?? null,
       tournamentId: tournamentId ? Number(tournamentId) : null,
@@ -102,12 +110,16 @@ export class TournamentController {
   }
 
   @Get('admin/match-report-drafts/:draftId')
-  async adminGetDraftDetail(@Param('draftId', ParseIntPipe) draftId: number) {
+  @UseGuards(AuthGuard)
+  async adminGetDraftDetail(@Req() request: any, @Param('draftId', ParseIntPipe) draftId: number) {
+    await this.requireAdmin(request);
     return await this.tournamentService.getDraftDetail(draftId);
   }
 
   @Post('admin/match-report-drafts/:draftId/review')
+  @UseGuards(AuthGuard)
   async adminReviewDraft(
+    @Req() request: any,
     @Param('draftId', ParseIntPipe) draftId: number,
     @Body()
     dto: {
@@ -116,11 +128,17 @@ export class TournamentController {
       reviewNote?: string;
     },
   ) {
-    return await this.tournamentService.reviewDraft(draftId, dto);
+    const admin = await this.requireAdmin(request);
+    if (!['approve', 'reject', 'null_match'].includes(dto?.action)) {
+      throw resultError(HttpStatus.BAD_REQUEST, 'Acción de revisión inválida');
+    }
+    return this.tournamentService.reviewDraft(draftId, { ...dto, adminId: admin.id });
   }
 
   @Post()
-  async createTournament(@Body() dto: CreateTournamentDto) {
+  @UseGuards(AuthGuard)
+  async createTournament(@Body() dto: CreateTournamentDto, @Req() request: any) {
+    await this.requireAdmin(request);
     return await this.tournamentService.createTournament(dto);
   }
 
@@ -139,6 +157,27 @@ export class TournamentController {
   }
 
   // Rounds KO de un torneo
+  @Get(':id/admin/configuration')
+  @UseGuards(AuthGuard)
+  async getConfiguration(@Param('id', ParseIntPipe) id: number, @Req() request: any) {
+    await this.requireAdmin(request);
+    return this.tournamentService.getConfiguration(id);
+  }
+
+  @Put(':id/admin/configuration')
+  @UseGuards(AuthGuard)
+  async updateConfiguration(@Param('id', ParseIntPipe) id: number, @Body() body: any, @Req() request: any) {
+    await this.requireAdmin(request);
+    return this.tournamentService.updateConfiguration(id, body);
+  }
+
+  @Post(':id/admin/bracket')
+  @UseGuards(AuthGuard)
+  async generateBracket(@Param('id', ParseIntPipe) id: number, @Body() body: any, @Req() request: any) {
+    await this.requireAdmin(request);
+    return this.tournamentService.generateBracket(id, body?.teamIds, body?.previousRound, body?.tiebreaks);
+  }
+
   @Get(':id/rounds/ko')
   async getKORoundsByTournament(
     @Param('id', ParseIntPipe) tournamentId: number,
@@ -220,8 +259,27 @@ export class TournamentController {
   }
 
   @Post('preview')
-  async preview(@Body() dto: any) {
-    return this.tournamentService.createDraft(dto);
+  @UseGuards(AuthGuard)
+  @UseInterceptors(
+    FilesInterceptor('images', MAX_MATCH_REPORT_IMAGES, {
+      limits: { fileSize: MAX_MATCH_REPORT_IMAGE_BYTES + 1, fields: 1 },
+    }),
+  )
+  async preview(
+    @Body() body: any,
+    @Req() request: any,
+    @UploadedFiles() files: Express.Multer.File[] = [],
+  ) {
+    const user = await this.userService.findOneByEmail(request.user.email);
+    if (!user) throw resultError(HttpStatus.FORBIDDEN, 'Usuario no autorizado');
+
+    let report: any;
+    try {
+      report = typeof body?.report === 'string' ? JSON.parse(body.report) : body;
+    } catch {
+      throw resultError(HttpStatus.BAD_REQUEST, 'Reporte inválido');
+    }
+    return this.tournamentService.createDraft(report, user, files);
   }
 
   @Post('null-match')
@@ -234,8 +292,4 @@ export class TournamentController {
     return this.tournamentService.createWeek(dto);
   }
 
-  // @Post('match-report-drafts')
-  // create(@Body() dto: any) {
-  //   return this.tournamentService.createDraft(dto);
-  // }
 }

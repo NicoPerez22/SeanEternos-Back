@@ -1,17 +1,25 @@
+import { MAX_MATCH_REPORT_IMAGES, MAX_MATCH_REPORT_IMAGE_BYTES } from './match-report-images.constants';
+import { UploadService } from 'src/upload/upload.service';
+import { User } from 'src/user/entity/user.entity';
+import { parseMatchResult } from './dto/round-result.dto';
 import {
   callProcedureRows,
   callProcedureCommand,
 } from 'shared/database/stored-procedure';
 import {
   BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  Logger,
   HttpException,
   HttpStatus,
   Injectable,
   InternalServerErrorException,
   NotFoundException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Any, QueryRunner, Repository } from 'typeorm';
+import { Any, EntityManager, QueryRunner, Repository } from 'typeorm';
 import { Tournament } from './entity/tournament.entity';
 import { Team } from 'src/team/entity/team.entity';
 import { Rounds } from './entity/rounds.entity';
@@ -113,6 +121,7 @@ export class TournamentService {
   private latestId: number = 0;
 
   constructor(
+    private readonly uploadService: UploadService,
     @InjectRepository(Tournament)
     private readonly tournamentRepository: Repository<Tournament>,
 
@@ -168,35 +177,39 @@ export class TournamentService {
   // -----------------------------------------------------
   async createTournament(dto: CreateTournamentDto) {
     const { name, logo, formatId, teamsIds, enableDraft, groups } = dto;
-
+    const { start, end, legs } = this.validateTournamentDates(dto);
+    const movements = this.validateCompetitionSettings(
+      dto.competitionSettings ?? { promotionCount: 0, relegationCount: 0 },
+      formatId ?? null, new Set(teamsIds ?? []).size,
+    );
     const groupsJson = formatId === 2 ? JSON.stringify(groups ?? []) : null;
 
-    const result: any = await this.dataSource.query(
-      `CALL sp_create_tournament(?, ?, ?, ?, ?, ?)`,
-      [
-        name,
-        logo,
-        formatId ?? null,
-        JSON.stringify(teamsIds ?? []),
-        enableDraft ? 1 : 0,
-        groupsJson,
-      ],
-    );
-    const tournamentId = result?.[0]?.[0]?.tournamentId;
+    const tournamentId = await this.dataSource.transaction(async manager => {
+      const result = await manager.query(
+        'CALL sp_create_tournament(?, ?, ?, ?, ?, ?)',
+        [name, logo, formatId ?? null, JSON.stringify(teamsIds ?? []), enableDraft ? 1 : 0, groupsJson],
+      );
+      const id = Number(result?.[0]?.[0]?.tournamentId);
+      if (!Number.isSafeInteger(id) || id < 1) {
+        throw new InternalServerErrorException('No se pudo crear el torneo');
+      }
 
-    await callProcedureCommand(this.dataSource, 'sp_ap_create_draft_status', [
-      tournamentId,
-    ]);
+      if (start || end) {
+        await callProcedureCommand(manager, 'sp_ap_update_tournament_configuration', [
+          name, start, end, formatId ?? null, id,
+        ]);
+      }
+      await callProcedureCommand(manager, 'sp_ap_save_competition_settings', [
+        id, movements.promotionCount, movements.relegationCount,
+        movements.promotionPlayoffCount, movements.relegationPlayoffCount,
+      ]);
+      await callProcedureCommand(manager, 'sp_ap_save_bracket_settings', [id, legs, legs]);
+      await callProcedureCommand(manager, 'sp_ap_create_draft_status', [id]);
+      return id;
+    });
 
-    // 3️⃣ Ejecutar draft en BACKGROUND si corresponde
-    if (enableDraft === true) {
-      await this.executeDraftAsync(tournamentId);
-    }
-
-    return {
-      message: 'Torneo creado exitosamente',
-      tournamentId,
-    };
+    if (enableDraft === true) await this.executeDraftAsync(tournamentId);
+    return { message: 'Torneo creado exitosamente', tournamentId };
   }
 
   async removeTournament(tournamentId: number) {
@@ -333,6 +346,7 @@ export class TournamentService {
         logo: tournamentFound.logo,
         format: tournamentFound.format,
         statistics: tournamentFound.statistics,
+        competitionSettings: await this.getCompetitionSettings(id),
       };
 
       return {
@@ -619,6 +633,195 @@ export class TournamentService {
     }
   }
 
+  async getConfiguration(id: number) {
+    const [tournament] = await callProcedureRows(this.dataSource, 'sp_ap_get_tournament_configuration', [id]);
+    if (!tournament) throw new NotFoundException('El torneo no existe');
+    const teams = await callProcedureRows(this.dataSource, 'sp_ap_get_configuration_teams', [id]);
+    const totals = tournament.bracketRound == null
+      ? new Map()
+      : await this.getBracketTotals(this.dataSource, id, Number(tournament.bracketRound));
+    const tiebreaks = [...totals].filter(([, tie]) => tie.complete && tie.scoreA === tie.scoreB)
+      .map(([tieId, tie]) => ({ tieId, teamA: tie.teamA, teamB: tie.teamB }));
+    return {
+      ...tournament, teams,
+      formatId: tournament.formatId == null ? null : Number(tournament.formatId),
+      legs: Number(tournament.legs),
+      formatLocked: Number(tournament.formatLocked) === 1,
+      competitionSettings: await this.getCompetitionSettings(id),
+      tiebreaks: totals.size > 1 ? tiebreaks : [],
+    };
+  }
+
+  async updateConfiguration(id: number, body: any) {
+    const name = typeof body?.name === 'string' ? body.name.trim() : '';
+    if (!name || name.length > 100) throw new BadRequestException('Ingresá un nombre de hasta 100 caracteres');
+    const { start, end, legs } = this.validateTournamentDates(body);
+
+    await this.dataSource.transaction(async manager => {
+      const [tournament] = await callProcedureRows(manager, 'sp_ap_lock_tournament_configuration', [id]);
+      if (!tournament) throw new NotFoundException('El torneo no existe');
+      const formatId = body.formatId === undefined ? tournament.formatId : body.formatId;
+      const formatChanged = Number(formatId) !== Number(tournament.formatId);
+      if (formatChanged && ![1, 2, 3].includes(formatId)) {
+        throw new BadRequestException('Seleccioná un formato válido');
+      }
+      if (formatChanged && Number(tournament.formatLocked) === 1) {
+        throw new ConflictException('El formato no se puede cambiar después de generar partidos o llaves');
+      }
+
+      if (body.competitionSettings != null || formatChanged) {
+        const settings = body.competitionSettings;
+        const existing = !formatChanged && (settings?.promotionPlayoffCount === undefined
+          || (settings?.relegationPlayoffCount === undefined && settings?.playoffCount === undefined))
+          ? await this.getCompetitionSettings(id, manager)
+          : null;
+        const movements = this.validateCompetitionSettings(
+          settings ?? { promotionCount: 0, relegationCount: 0 },
+          formatId, Number(tournament.teamCount), existing,
+        );
+        await callProcedureCommand(manager, 'sp_ap_save_competition_settings', [
+          id, movements.promotionCount, movements.relegationCount,
+          movements.promotionPlayoffCount, movements.relegationPlayoffCount,
+        ]);
+      }
+      await callProcedureCommand(manager, 'sp_ap_update_tournament_configuration', [name, start, end, formatId, id]);
+      await callProcedureCommand(manager, 'sp_ap_save_bracket_settings', [id, legs, legs]);
+    });
+    return { message: 'Configuración guardada' };
+  }
+
+  private async getCompetitionSettings(id: number, executor: DataSource | EntityManager = this.dataSource) {
+    const [settings] = await callProcedureRows(executor, 'sp_ap_get_competition_settings', [id]);
+    return settings ?? null;
+  }
+
+  private validateCompetitionSettings(value: any, formatId: number | null, teamCount: number, existing?: { promotionPlayoffCount: number; relegationPlayoffCount: number } | null) {
+    const promotionCount = value?.promotionCount;
+    const relegationCount = value?.relegationCount;
+    const promotionPlayoffCount = value?.promotionPlayoffCount === undefined
+      ? existing?.promotionPlayoffCount ?? 0
+      : value.promotionPlayoffCount;
+    const requestedRelegationPlayoff = value?.relegationPlayoffCount === undefined
+      ? value?.playoffCount
+      : value.relegationPlayoffCount;
+    const relegationPlayoffCount = requestedRelegationPlayoff === undefined
+      ? existing?.relegationPlayoffCount ?? 0
+      : requestedRelegationPlayoff;
+    const counts = [promotionCount, relegationCount, promotionPlayoffCount, relegationPlayoffCount];
+    if (!counts.every(count => Number.isInteger(count) && count >= 0 && count <= 65535)) {
+      throw new BadRequestException('Los ascensos, descensos y promociones deben ser números enteros desde 0');
+    }
+    const total = counts.reduce((sum, count) => sum + count, 0);
+    if (formatId !== 3 && total > 0) {
+      throw new BadRequestException('Los ascensos, descensos y promociones se configuran en torneos de liga');
+    }
+    if (total > teamCount) {
+      throw new BadRequestException('La suma de ascensos, descensos y promociones supera la cantidad de equipos inscritos');
+    }
+    return { promotionCount, relegationCount, promotionPlayoffCount, relegationPlayoffCount };
+  }
+
+  private validateTournamentDates(body: { startDate?: unknown; endDate?: unknown; legs?: unknown }) {
+    const start = body.startDate || null;
+    const end = body.endDate || null;
+    const legs = Number(body.legs ?? 1);
+    const validDate = (date: unknown): date is string | null => {
+      if (date === null) return true;
+      if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date) || date < '1000-01-01') return false;
+      const parsed = new Date(date + 'T00:00:00Z');
+      return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === date;
+    };
+    if (!validDate(start) || !validDate(end) || (start && end && start > end) || ![1, 2].includes(legs)) {
+      throw new BadRequestException('Revisá las fechas y la cantidad de partidos por llave');
+    }
+    return { start, end, legs };
+  }
+
+  private async getBracketTotals(executor: DataSource | QueryRunner | EntityManager, tournamentId: number, round: number) {
+    const matches = await callProcedureRows(executor, 'sp_ap_lock_bracket_round_matches', [tournamentId, round]);
+    const totals = new Map<number, {
+      teamA: number; teamB: number; scoreA: number; scoreB: number; complete: boolean;
+    }>();
+    for (const match of matches) {
+      const tieId = Number(match.tieId);
+      const total = totals.get(tieId) ?? {
+        teamA: Number(match.teamA), teamB: Number(match.teamB), scoreA: 0, scoreB: 0, complete: true,
+      };
+      total.complete &&= Number(match.state) === 1 && Number(match.isNullMatch) !== 1
+        && match.homeGoals != null && match.awayGoals != null;
+      const aIsHome = Number(match.home) === total.teamA;
+      total.scoreA += Number(aIsHome ? match.homeGoals : match.awayGoals);
+      total.scoreB += Number(aIsHome ? match.awayGoals : match.homeGoals);
+      totals.set(tieId, total);
+    }
+    return totals;
+  }
+
+  async generateBracket(tournamentId: number, teamIds: unknown, previousRound: unknown, tiebreaks: unknown) {
+    return this.dataSource.transaction(async manager => {
+      const [tournament] = await callProcedureRows(manager, 'sp_ap_lock_bracket_tournament', [tournamentId]);
+      if (!tournament) throw new NotFoundException('El torneo no existe');
+      if (![1, 2].includes(Number(tournament.formatId))) {
+        throw new BadRequestException('El formato del torneo debe incluir eliminatorias');
+      }
+      const [settings] = await callProcedureRows(manager, 'sp_ap_get_bracket_settings', [tournamentId]);
+      const legs = Number(settings?.legs ?? 1);
+      const [last] = await callProcedureRows(manager, 'sp_ap_get_latest_bracket_round', [tournamentId]);
+      if (Number(last.standaloneMatches) === 1) {
+        throw new ConflictException('El torneo ya tiene partidos de eliminación sin una llave asociada');
+      }
+      const round = Number(last.round ?? 0) + 1;
+      if (previousRound !== round - 1) {
+        throw new ConflictException('La ronda cambió. Volvé a abrir la configuración.');
+      }
+      let qualifiers: number[];
+      if (round === 1) {
+        const teams = await callProcedureRows(manager, 'sp_ap_get_draft_teams', [tournamentId]);
+        const registered = teams.map(team => Number(team.teamId));
+        if (!Array.isArray(teamIds) || (Number(tournament.formatId) === 2 && !teamIds.length)) {
+          throw new BadRequestException('Seleccioná los equipos clasificados');
+        }
+        qualifiers = teamIds.length ? teamIds : registered;
+        if (new Set(qualifiers).size !== qualifiers.length || qualifiers.some(id => !registered.includes(id))) {
+          throw new BadRequestException('Los clasificados deben ser equipos distintos inscritos en el torneo');
+        }
+      } else {
+        const totals = await this.getBracketTotals(manager, tournamentId, round - 1);
+        if ([...totals.values()].some(tie => !tie.complete)) {
+          throw new ConflictException('Todos los cruces de la etapa anterior deben tener resultados válidos');
+        }
+        if (totals.size === 1) throw new ConflictException('La final ya está generada');
+        qualifiers = [];
+        for (const [tieId, tie] of totals) {
+          if (tie.scoreA !== tie.scoreB) {
+            qualifiers.push(tie.scoreA > tie.scoreB ? tie.teamA : tie.teamB);
+            continue;
+          }
+          const winner = Number((tiebreaks as Record<number, unknown>)?.[tieId]);
+          if (![tie.teamA, tie.teamB].includes(winner)) {
+            throw new ConflictException('Elegí el ganador de cada llave empatada');
+          }
+          await callProcedureCommand(manager, 'sp_ap_save_bracket_decision', [tieId, winner]);
+          qualifiers.push(winner);
+        }
+        await callProcedureCommand(manager, 'sp_ap_close_bracket_round', [tournamentId, round - 1]);
+      }
+      if (![2, 4, 8, 16, 32, 64].includes(qualifiers.length)
+        || new Set(qualifiers).size !== qualifiers.length) {
+        throw new BadRequestException('Seleccioná 2, 4, 8, 16, 32 o 64 equipos distintos');
+      }
+
+      for (let index = 0; index < qualifiers.length; index += 2) {
+        const [home, away] = qualifiers.slice(index, index + 2);
+        const tie = await callProcedureCommand(manager, 'sp_ap_create_bracket_tie', [tournamentId, round, home, away]);
+        for (let leg = 1; leg <= legs; leg++) {
+          await callProcedureCommand(manager, 'sp_ap_create_bracket_match', [tournamentId, round, tie.insertId, leg, leg === 1 ? home : away, leg === 1 ? away : home]);
+        }
+      }
+      return { round, ties: qualifiers.length / 2 };
+    });
+  }
+
   async getRoundsByTeamId(teamId: number, tournamentId?: number) {
     const apiResponse = new ApiResponse<any>();
 
@@ -636,6 +839,7 @@ export class TournamentService {
           ...r,
 
           // 🔥 etiqueta clara para frontend
+          hasPendingReport: Number(r.hasPendingReport) === 1,
           label: r.stage === 'KO' ? (r.leg === 1 ? 'Ida' : 'Vuelta') : null,
 
           homeLogoUrl:
@@ -715,6 +919,7 @@ export class TournamentService {
           homeGoals: row.homeGoals,
           awayGoals: row.awayGoals,
           state: row.state,
+          date: row.weekStart ?? null,
         });
       }
 
@@ -1314,22 +1519,82 @@ export class TournamentService {
     };
   }
 
-  async createDraft(dto: any) {
-    const result: any = await this.dataSource.query(
-      `CALL sp_create_match_report_draft(?, ?, ?, ?, ?, ?)`,
-      [
-        dto.roundId,
-        dto.tournamentId,
-        dto.homeGoals ?? 0,
-        dto.awayGoals ?? 0,
-        JSON.stringify(dto.events ?? []),
-        dto.createdByUserId ?? null,
-      ],
-    );
+  async createDraft(body: any, user: User, files: Express.Multer.File[]) {
+    const parsed = parseMatchResult(body);
+    const roundId = Number(body?.roundId);
+    if (!parsed.ok || !Number.isSafeInteger(roundId) || roundId < 1) {
+      throw new BadRequestException(parsed.ok ? 'Partido inválido' : parsed.message);
+    }
+    if (files.length > MAX_MATCH_REPORT_IMAGES || files.some(({ buffer, size, mimetype }) =>
+      size > MAX_MATCH_REPORT_IMAGE_BYTES || mimetype !== 'image/jpeg' ||
+      buffer.subarray(0, 3).toString('hex') !== 'ffd8ff')) {
+      throw new BadRequestException(`Se admiten hasta ${MAX_MATCH_REPORT_IMAGES} imágenes JPEG de 300 KB cada una`);
+    }
 
-    const draftId = result?.[0]?.[0]?.draftId;
+    const runner = this.dataSource.createQueryRunner();
+    const uploads: Awaited<ReturnType<UploadService['uploadReportImage']>>[] = [];
+    try {
+      await runner.connect();
+      await runner.startTransaction();
+      const [round] = await callProcedureRows(runner, 'sp_ap_lock_round_for_report', [roundId]);
+      if (!round) throw new NotFoundException('El partido no existe');
+      if (Number(user.idRol) !== 1 && ![round.homeOwner, round.awayOwner]
+        .some(owner => Number(owner) === Number(user.id))) {
+        throw new ForbiddenException('Solo los responsables de los equipos pueden reportar este partido');
+      }
+      if (Number(round.tournamentId) !== parsed.value.tournamentId) {
+        throw new BadRequestException('El partido no corresponde al torneo del reporte');
+      }
+      if (Number(round.state) !== 0) throw new ConflictException('El partido ya fue reportado');
+      if (Number(round.hasPendingReport) === 1) {
+        throw new ConflictException('Ya hay un reporte de este partido pendiente de revisión');
+      }
 
-    return { message: 'Draft creado', draftId };
+      try {
+        const uploadBatchSize = 4;
+        for (let start = 0; start < files.length; start += uploadBatchSize) {
+          const batch = files.slice(start, start + uploadBatchSize);
+          const results = await Promise.allSettled(batch.map(file => this.uploadService.uploadReportImage(file)));
+          for (const result of results) {
+            if (result.status === 'fulfilled') uploads.push(result.value);
+          }
+          if (results.some(result => result.status === 'rejected')) {
+            throw new Error('Error al subir capturas');
+          }
+        }
+      } catch {
+        throw new ServiceUnavailableException(
+          'No se pudo subir la captura. Reintentá o quitá las imágenes para enviar el marcador.',
+        );
+      }
+
+      const { homeGoals, awayGoals, events } = parsed.value;
+      const result = await runner.query('CALL sp_create_match_report_draft(?, ?, ?, ?, ?, ?)', [
+        roundId, round.tournamentId, homeGoals, awayGoals, JSON.stringify(events), user.id,
+      ]);
+      const draftId = Number(result?.[0]?.[0]?.draftId);
+      if (!Number.isSafeInteger(draftId) || draftId < 1) {
+        throw new InternalServerErrorException('No se pudo crear el reporte');
+      }
+      for (const image of uploads) {
+        await callProcedureCommand(runner, 'sp_ap_create_report_image', [draftId, image.public_id, image.secure_url]);
+      }
+      await runner.commitTransaction();
+      return { message: 'Reporte enviado a revisión', draftId };
+    } catch (error) {
+      try {
+        if (runner.isTransactionActive) await runner.rollbackTransaction();
+      } catch (rollbackError) {
+        Logger.error('No se pudo revertir el reporte fallido', rollbackError, TournamentService.name);
+      }
+      const cleanup = await Promise.allSettled(uploads.map(image => this.uploadService.deleteFile(image.public_id)));
+      if (cleanup.some(result => result.status === 'rejected')) {
+        Logger.error('No se pudieron eliminar todas las capturas del reporte fallido', TournamentService.name);
+      }
+      throw error;
+    } finally {
+      await runner.release();
+    }
   }
 
   async listDrafts(filters: {
@@ -1357,7 +1622,8 @@ export class TournamentService {
     if (!header)
       throw new NotFoundException(`Draft no encontrado id=${draftId}`);
 
-    return { message: 'Detalle draft', data: { ...header, events } };
+    const images = await callProcedureRows(this.dataSource, 'sp_ap_get_report_images', [draftId]);
+    return { message: 'Detalle draft', data: { ...header, events, images } };
   }
 
   async reviewDraft(

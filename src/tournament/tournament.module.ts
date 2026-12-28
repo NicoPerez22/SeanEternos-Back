@@ -1,3 +1,4 @@
+import { UploadModule } from 'src/upload/upload.module';
 import { Module } from '@nestjs/common';
 import { TournamentService } from './tournament.service';
 import { TypeOrmModule } from '@nestjs/typeorm';
@@ -17,6 +18,7 @@ import { RoundResultService } from './round-result.service';
 @Module({
   imports: [
     UserModule,
+    UploadModule,
     TypeOrmModule.forFeature([
       FormatTournament,
       Team,

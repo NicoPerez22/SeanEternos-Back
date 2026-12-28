@@ -628,9 +628,17 @@ BEGIN
     r.groupNumber  AS groupNumber,
     r.round        AS round,
     r.state        AS state,
+    EXISTS (
+      SELECT 1 FROM match_report_drafts d
+      WHERE d.roundId = r.id AND d.status = 'pending'
+    ) AS hasPendingReport,
     r.stage        AS stage,
     r.tieId        AS tieId,
     r.leg          AS leg,
+    sw.id          AS seasonWeekId,
+    sw.weekNumber  AS weekNumber,
+    DATE_FORMAT(sw.startDate, '%Y-%m-%d') AS weekStart,
+    DATE_FORMAT(sw.endDate, '%Y-%m-%d') AS weekEnd,
 
     r.home         AS homeTeamId,
     th.name        AS homeTeamName,
@@ -647,6 +655,7 @@ BEGIN
 
   FROM rounds r
   INNER JOIN tournament t ON t.id = r.tournamentId
+  LEFT JOIN season_weeks sw ON sw.id = r.seasonWeekId
   INNER JOIN teams th ON th.id = r.home
   INNER JOIN teams ta ON ta.id = r.away
   LEFT JOIN image ih ON ih.id = th.idLogo
@@ -688,10 +697,12 @@ BEGIN
     r.away,
     r.homeGoals,
     r.awayGoals,
-    r.state
+    r.state,
+    DATE_FORMAT(sw.startDate, '%Y-%m-%d') AS weekStart
 
   FROM ties t
   JOIN rounds r ON r.tieId = t.id
+  LEFT JOIN season_weeks sw ON sw.id = r.seasonWeekId
   JOIN teams ta ON ta.id = t.teamA
   JOIN teams tb ON tb.id = t.teamB
   LEFT JOIN image ia ON ia.id = ta.idLogo
@@ -699,7 +710,7 @@ BEGIN
 
   WHERE t.tournamentId = p_tournament_id
 
-  ORDER BY t.round ASC, t.id ASC, r.matchday ASC;
+  ORDER BY t.round ASC, t.id ASC, r.leg ASC, r.id ASC;
 END$$
 
 -- src/tournament/tournament.service.ts:getDraftStatus
@@ -1501,6 +1512,355 @@ BEGIN
 
   SELECT v_report_id AS reportId, v_kept AS eventsKept,
     v_added AS eventsAdded, v_removed AS eventsRemoved;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_ap_get_tournament_configuration$$
+CREATE PROCEDURE sp_ap_get_tournament_configuration(IN p_id INT)
+SQL SECURITY INVOKER
+BEGIN
+  SELECT t.name, t.formatId, DATE_FORMAT(t.startDate, '%Y-%m-%d') AS startDate,
+        DATE_FORMAT(t.endDate, '%Y-%m-%d') AS endDate, COALESCE(c.legs, 1) AS legs,
+        (EXISTS (SELECT 1 FROM rounds r WHERE r.tournamentId = t.id)
+          OR EXISTS (SELECT 1 FROM ties k WHERE k.tournamentId = t.id)) AS formatLocked,
+        (SELECT MAX(r.round) FROM ties r WHERE r.tournamentId = t.id) AS bracketRound
+       FROM tournament t LEFT JOIN tournament_bracket_settings c ON c.tournamentId = t.id
+       WHERE t.id = p_id;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_ap_get_configuration_teams$$
+CREATE PROCEDURE sp_ap_get_configuration_teams(IN p_id INT)
+SQL SECURITY INVOKER
+BEGIN
+  SELECT t.id, t.name FROM tournament_teams tt JOIN teams t ON t.id = tt.teamsId
+       WHERE tt.tournamentId = p_id ORDER BY t.name, t.id;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_ap_lock_tournament_configuration$$
+CREATE PROCEDURE sp_ap_lock_tournament_configuration(IN p_id INT)
+SQL SECURITY INVOKER
+BEGIN
+  SELECT t.id, t.formatId,
+    (EXISTS (SELECT 1 FROM rounds r WHERE r.tournamentId = t.id)
+      OR EXISTS (SELECT 1 FROM ties k WHERE k.tournamentId = t.id)) AS formatLocked,
+    (SELECT COUNT(DISTINCT tt.teamsId) FROM tournament_teams tt WHERE tt.tournamentId = t.id) AS teamCount
+  FROM tournament t WHERE t.id = p_id FOR UPDATE;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_ap_update_tournament_configuration$$
+CREATE PROCEDURE sp_ap_update_tournament_configuration(IN p_name VARCHAR(100), IN p_start_date DATE, IN p_end_date DATE, IN p_format_id INT, IN p_id INT)
+SQL SECURITY INVOKER
+BEGIN
+  UPDATE tournament SET name = p_name, startDate = p_start_date, endDate = p_end_date,
+    formatId = p_format_id WHERE id = p_id;
+  SELECT ROW_COUNT() AS affectedRows;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_ap_save_bracket_settings$$
+CREATE PROCEDURE sp_ap_save_bracket_settings(IN p_id INT, IN p_legs TINYINT, IN p_update_legs TINYINT)
+SQL SECURITY INVOKER
+BEGIN
+  INSERT INTO tournament_bracket_settings (tournamentId, legs) VALUES (p_id, p_legs)
+         ON DUPLICATE KEY UPDATE legs = p_update_legs;
+  SELECT ROW_COUNT() AS affectedRows;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_ap_lock_bracket_tournament$$
+CREATE PROCEDURE sp_ap_lock_bracket_tournament(IN p_id INT)
+SQL SECURITY INVOKER
+BEGIN
+  SELECT formatId FROM tournament WHERE id = p_id FOR UPDATE;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_ap_get_bracket_settings$$
+CREATE PROCEDURE sp_ap_get_bracket_settings(IN p_id INT)
+SQL SECURITY INVOKER
+BEGIN
+  SELECT legs FROM tournament_bracket_settings WHERE tournamentId = p_id;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_ap_get_latest_bracket_round$$
+CREATE PROCEDURE sp_ap_get_latest_bracket_round(IN p_id INT)
+SQL SECURITY INVOKER
+BEGIN
+  SELECT MAX(round) AS round, EXISTS (
+    SELECT 1 FROM rounds r WHERE r.tournamentId = p_id AND r.stage = 'KO' AND r.tieId IS NULL
+  ) AS standaloneMatches
+  FROM ties WHERE tournamentId = p_id;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_ap_lock_bracket_round_matches$$
+CREATE PROCEDURE sp_ap_lock_bracket_round_matches(IN p_id INT, IN p_round_number INT)
+SQL SECURITY INVOKER
+BEGIN
+  SELECT t.id AS tieId, t.teamA, t.teamB, r.home, r.homeGoals, r.awayGoals, r.state, r.isNullMatch
+           FROM ties t LEFT JOIN rounds r ON r.tieId = t.id
+           WHERE t.tournamentId = p_id AND t.round = p_round_number ORDER BY t.id, r.leg FOR UPDATE;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_ap_create_bracket_tie$$
+CREATE PROCEDURE sp_ap_create_bracket_tie(IN p_id INT, IN p_round_number INT, IN p_team_a INT, IN p_team_b INT)
+SQL SECURITY INVOKER
+BEGIN
+  INSERT INTO ties (tournamentId, round, teamA, teamB, isFinished) VALUES (p_id, p_round_number, p_team_a, p_team_b, 0);
+  SELECT ROW_COUNT() AS affectedRows, LAST_INSERT_ID() AS insertId;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_ap_create_bracket_match$$
+CREATE PROCEDURE sp_ap_create_bracket_match(IN p_id INT, IN p_round_number INT, IN p_tie_id INT, IN p_leg INT, IN p_home INT, IN p_away INT)
+SQL SECURITY INVOKER
+BEGIN
+  INSERT INTO rounds (tournamentId, round, matchday, stage, tieId, leg, home, away, state)
+             VALUES (p_id, p_round_number, NULL, 'KO', p_tie_id, p_leg, p_home, p_away, 0);
+  SELECT ROW_COUNT() AS affectedRows;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_ap_lock_round_for_report$$
+CREATE PROCEDURE sp_ap_lock_round_for_report(IN p_id INT)
+SQL SECURITY INVOKER
+BEGIN
+  SELECT r.tournamentId, r.state, h.userId AS homeOwner, a.userId AS awayOwner,
+    EXISTS (
+      SELECT 1 FROM match_report_drafts d
+      WHERE d.roundId = r.id AND d.status = 'pending'
+      FOR UPDATE
+    ) AS hasPendingReport
+         FROM rounds r JOIN teams h ON h.id = r.home JOIN teams a ON a.id = r.away
+         WHERE r.id = p_id FOR UPDATE;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_ap_create_report_image$$
+CREATE PROCEDURE sp_ap_create_report_image(IN p_id INT, IN p_public_id VARCHAR(255), IN p_secure_url VARCHAR(1024))
+SQL SECURITY INVOKER
+BEGIN
+  INSERT INTO match_report_images (draftId, publicId, secureUrl) VALUES (p_id, p_public_id, p_secure_url);
+  SELECT ROW_COUNT() AS affectedRows;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_ap_get_report_images$$
+CREATE PROCEDURE sp_ap_get_report_images(IN p_id INT)
+SQL SECURITY INVOKER
+BEGIN
+  SELECT id, secureUrl FROM match_report_images WHERE draftId = p_id ORDER BY id;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_ap_save_bracket_decision$$
+CREATE PROCEDURE sp_ap_save_bracket_decision(IN p_tie_id INT, IN p_winner_id INT)
+SQL SECURITY INVOKER
+BEGIN
+  INSERT INTO tournament_bracket_decisions (tieId, winnerId) VALUES (p_tie_id, p_winner_id);
+  SELECT ROW_COUNT() AS affectedRows;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_ap_close_bracket_round$$
+CREATE PROCEDURE sp_ap_close_bracket_round(IN p_tournament_id INT, IN p_round INT)
+SQL SECURITY INVOKER
+BEGIN
+  UPDATE ties SET isFinished = 1 WHERE tournamentId = p_tournament_id AND round = p_round;
+  SELECT ROW_COUNT() AS affectedRows;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_ap_get_competition_settings$$
+CREATE PROCEDURE sp_ap_get_competition_settings(IN p_id INT)
+SQL SECURITY INVOKER
+BEGIN
+  SELECT promotionCount, relegationCount, promotionPlayoffCount, relegationPlayoffCount,
+    relegationPlayoffCount AS playoffCount
+  FROM tournament_competition_settings
+  WHERE tournamentId = p_id;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_ap_save_competition_settings$$
+CREATE PROCEDURE sp_ap_save_competition_settings(IN p_id INT, IN p_promoted SMALLINT UNSIGNED, IN p_relegated SMALLINT UNSIGNED, IN p_promotion_playoffs SMALLINT UNSIGNED, IN p_relegation_playoffs SMALLINT UNSIGNED)
+SQL SECURITY INVOKER
+BEGIN
+  INSERT INTO tournament_competition_settings (
+    tournamentId, promotionCount, relegationCount, promotionPlayoffCount, relegationPlayoffCount
+  )
+  VALUES (p_id, p_promoted, p_relegated, p_promotion_playoffs, p_relegation_playoffs)
+  ON DUPLICATE KEY UPDATE promotionCount = p_promoted, relegationCount = p_relegated,
+    promotionPlayoffCount = p_promotion_playoffs, relegationPlayoffCount = p_relegation_playoffs;
+  SELECT ROW_COUNT() AS affectedRows;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_ap_get_fantasy_lineup$$
+CREATE PROCEDURE sp_ap_get_fantasy_lineup(IN p_user_id INT UNSIGNED)
+SQL SECURITY INVOKER
+BEGIN
+  SELECT DATE_FORMAT(f.weekStart, '%Y-%m-%d') AS week, f.changes, f.version,
+    s.slot, p.id, p.name, p.lastName, p.position, p.valoration AS rating,
+    t.id AS clubId, t.name AS clubName, logo.secureUrl AS clubLogo, photo.secureUrl AS photo
+  FROM fantasy_lineups f
+  LEFT JOIN fantasy_starters s ON s.userId = f.userId
+  LEFT JOIN players p ON p.id = s.playerId
+  LEFT JOIN teams t ON t.id = s.clubId
+  LEFT JOIN image logo ON logo.id = t.idLogo
+  LEFT JOIN image photo ON photo.id = p.photo
+  WHERE f.userId = p_user_id
+  ORDER BY s.slot;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_ap_lock_fantasy_lineup$$
+CREATE PROCEDURE sp_ap_lock_fantasy_lineup(IN p_user_id INT UNSIGNED, IN p_week DATE)
+SQL SECURITY INVOKER
+BEGIN
+  INSERT INTO fantasy_lineups (userId, weekStart) VALUES (p_user_id, p_week)
+  ON DUPLICATE KEY UPDATE userId = p_user_id;
+  SELECT DATE_FORMAT(weekStart, '%Y-%m-%d') AS week, changes, version
+  FROM fantasy_lineups WHERE userId = p_user_id FOR UPDATE;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_ap_lock_fantasy_player$$
+CREATE PROCEDURE sp_ap_lock_fantasy_player(IN p_player_id BIGINT UNSIGNED)
+SQL SECURITY INVOKER
+BEGIN
+  SELECT p.id, p.idTeam AS clubId
+  FROM players p
+  WHERE p.id = p_player_id AND p.isHabilitado = 1
+    AND EXISTS (SELECT 1 FROM teams t WHERE t.id = p.idTeam)
+  FOR UPDATE;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_ap_save_fantasy_starter$$
+CREATE PROCEDURE sp_ap_save_fantasy_starter(IN p_user_id INT UNSIGNED, IN p_slot TINYINT UNSIGNED, IN p_player_id BIGINT UNSIGNED, IN p_club_id INT)
+SQL SECURITY INVOKER
+BEGIN
+  DECLARE v_affected INT;
+  IF EXISTS (SELECT 1 FROM fantasy_starters WHERE userId = p_user_id AND slot = p_slot) THEN
+    UPDATE fantasy_starters SET playerId = p_player_id, clubId = p_club_id
+    WHERE userId = p_user_id AND slot = p_slot;
+    SET v_affected = ROW_COUNT();
+  ELSE
+    INSERT INTO fantasy_starters (userId, slot, playerId, clubId) VALUES (p_user_id, p_slot, p_player_id, p_club_id);
+    SET v_affected = ROW_COUNT();
+  END IF;
+  INSERT INTO fantasy_starter_history (userId, slot, playerId, clubId)
+  VALUES (p_user_id, p_slot, p_player_id, p_club_id);
+  SELECT v_affected AS affectedRows;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_ap_update_fantasy_lineup$$
+CREATE PROCEDURE sp_ap_update_fantasy_lineup(IN p_user_id INT UNSIGNED, IN p_week DATE, IN p_changes TINYINT UNSIGNED)
+SQL SECURITY INVOKER
+BEGIN
+  UPDATE fantasy_lineups SET weekStart = p_week, changes = p_changes, version = version + 1
+  WHERE userId = p_user_id;
+  SELECT ROW_COUNT() AS affectedRows;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_ap_get_fantasy_scoring_weeks$$
+CREATE PROCEDURE sp_ap_get_fantasy_scoring_weeks()
+SQL SECURITY INVOKER
+BEGIN
+  WITH scheduled AS (
+    SELECT DATE(COALESCE(sw.startDate, r.startDate)) AS scheduledDay
+    FROM rounds r LEFT JOIN season_weeks sw ON sw.id = r.seasonWeekId
+  )
+  SELECT DISTINCT DATE_FORMAT(DATE_SUB(scheduledDay, INTERVAL WEEKDAY(scheduledDay) DAY), '%Y-%m-%d') AS week
+  FROM scheduled
+  WHERE DATE_SUB(scheduledDay, INTERVAL WEEKDAY(scheduledDay) DAY) <= DATE(UTC_TIMESTAMP() - INTERVAL 3 HOUR)
+  ORDER BY week DESC;
+END$$
+
+-- A NULL user returns the global table. A user plus a week returns the same score
+-- calculation with the historical lineup and its individual match contributions.
+DROP PROCEDURE IF EXISTS sp_ap_get_fantasy_standings$$
+CREATE PROCEDURE sp_ap_get_fantasy_standings(IN p_week DATE, IN p_user_id INT UNSIGNED)
+SQL SECURITY INVOKER
+BEGIN
+  WITH scheduled AS (
+    SELECT r.id, r.tournamentId, r.home, r.away, r.homeGoals, r.awayGoals, r.state, r.isNullMatch,
+      DATE(COALESCE(sw.startDate, r.startDate)) AS scheduledDay
+    FROM rounds r LEFT JOIN season_weeks sw ON sw.id = r.seasonWeekId
+  ), dated_rounds AS (
+    SELECT scheduled.*, DATE_SUB(scheduledDay, INTERVAL WEEKDAY(scheduledDay) DAY) AS weekStart
+    FROM scheduled
+  ), eligible_rounds AS (
+    SELECT * FROM dated_rounds
+    WHERE weekStart <= DATE(UTC_TIMESTAMP() - INTERVAL 3 HOUR)
+      AND (p_week IS NULL OR weekStart = p_week)
+  ), weeks AS (
+    SELECT DISTINCT weekStart FROM eligible_rounds
+    UNION
+    SELECT p_week WHERE p_user_id IS NOT NULL AND p_week IS NOT NULL
+  ), ranked_picks AS (
+    SELECT w.weekStart, h.userId, h.slot, h.playerId, h.clubId,
+      ROW_NUMBER() OVER (PARTITION BY w.weekStart, h.userId, h.slot ORDER BY h.selectedAt DESC, h.id DESC) AS pickOrder
+    FROM weeks w
+    JOIN fantasy_starter_history h ON h.selectedAt <= w.weekStart + INTERVAL 3 HOUR
+    WHERE p_user_id IS NULL OR h.userId = p_user_id
+  ), player_events AS (
+    SELECT mr.roundId, me.teamId, me.playerId,
+      SUM(me.eventType = 'GOAL') AS goals,
+      SUM(me.eventType = 'YELLOW') AS yellowCards,
+      MAX(me.eventType = 'RED') AS redCard
+    FROM eligible_rounds r
+    JOIN match_reports mr ON mr.roundId = r.id
+    JOIN match_events me ON me.reportId = mr.id
+    WHERE r.state = 1 AND r.isNullMatch = 0
+    GROUP BY mr.roundId, me.teamId, me.playerId
+  ), match_data AS (
+    SELECT h.userId, h.slot, h.playerId, h.clubId, r.id AS matchId, r.tournamentId,
+      CASE WHEN r.home = h.clubId THEN r.away ELSE r.home END AS opponentId,
+      CASE WHEN r.home = h.clubId THEN r.homeGoals ELSE r.awayGoals END AS teamGoals,
+      CASE WHEN r.home = h.clubId THEN r.awayGoals ELSE r.homeGoals END AS opponentGoals,
+      CASE WHEN r.id IS NULL THEN 'none'
+        WHEN r.isNullMatch = 1 THEN 'void'
+        WHEN r.state = 1 AND r.homeGoals IS NOT NULL AND r.awayGoals IS NOT NULL THEN 'final'
+        ELSE 'pending' END AS matchStatus,
+      COALESCE(e.goals, 0) AS goals,
+      COALESCE(e.yellowCards, 0) AS yellowCards,
+      COALESCE(e.redCard, 0) AS redCard
+    FROM ranked_picks h
+    LEFT JOIN eligible_rounds r ON r.weekStart = h.weekStart AND (r.home = h.clubId OR r.away = h.clubId)
+    LEFT JOIN player_events e ON e.roundId = r.id AND e.teamId = h.clubId AND e.playerId = h.playerId
+    WHERE h.pickOrder = 1
+  ), breakdown AS (
+    SELECT match_data.*,
+      CASE WHEN matchStatus = 'final' THEN goals ELSE 0 END AS goalPoints,
+      CASE WHEN matchStatus <> 'final' THEN 0
+           WHEN redCard = 1 THEN -3 WHEN yellowCards >= 2 THEN -2 ELSE 0 END AS cardPoints,
+      CASE WHEN matchStatus = 'final' THEN -opponentGoals ELSE 0 END AS concededPoints,
+      CASE WHEN matchStatus <> 'final' OR teamGoals = opponentGoals THEN 0
+           WHEN teamGoals > opponentGoals THEN 2 ELSE -1 END AS resultPoints
+    FROM match_data
+  ), match_points AS (
+    SELECT breakdown.*, goalPoints + cardPoints + concededPoints + resultPoints AS points
+    FROM breakdown
+  ), scores AS (
+    SELECT userId, SUM(points) AS points
+    FROM match_points
+    GROUP BY userId
+  ), participants AS (
+    SELECT DISTINCT userId FROM fantasy_starter_history
+    WHERE p_user_id IS NULL AND (p_week IS NULL OR selectedAt < p_week + INTERVAL 7 DAY + INTERVAL 3 HOUR)
+  )
+  SELECT RANK() OVER (ORDER BY COALESCE(s.points, 0) DESC) AS place,
+    f.userId, u.userName AS displayName, COALESCE(s.points, 0) AS points, NULL AS detail
+  FROM participants f
+  JOIN users u ON u.id = f.userId
+  LEFT JOIN scores s ON s.userId = f.userId
+  UNION ALL
+  SELECT NULL AS place, m.userId, u.userName AS displayName, m.points,
+    JSON_OBJECT('slot', m.slot, 'playerId', m.playerId,
+      'playerName', COALESCE(NULLIF(TRIM(CONCAT_WS(' ', p.name, p.lastName)), ''), 'Jugador retirado'),
+      'clubName', COALESCE(t.name, 'Club retirado'), 'clubLogo', logo.secureUrl,
+      'photo', photo.secureUrl, 'position', p.position,
+      'matchId', m.matchId, 'competition', competition.name,
+      'opponent', opponent.name, 'status', m.matchStatus,
+      'teamGoals', m.teamGoals, 'opponentGoals', m.opponentGoals,
+      'goals', m.goals, 'yellowCards', m.yellowCards, 'redCard', m.redCard,
+      'goalPoints', m.goalPoints, 'cardPoints', m.cardPoints,
+      'concededPoints', m.concededPoints, 'resultPoints', m.resultPoints) AS detail
+  FROM match_points m
+  JOIN users u ON u.id = m.userId
+  LEFT JOIN players p ON p.id = m.playerId
+  LEFT JOIN teams t ON t.id = m.clubId
+  LEFT JOIN image logo ON logo.id = t.idLogo
+  LEFT JOIN image photo ON photo.id = p.photo
+  LEFT JOIN teams opponent ON opponent.id = m.opponentId
+  LEFT JOIN tournament competition ON competition.id = m.tournamentId
+  WHERE p_user_id IS NOT NULL
+  ORDER BY place, displayName, userId;
 END$$
 
 DELIMITER ;
